@@ -11,6 +11,9 @@ risk-factors/
 *.xlsx
 *.png
 
+# Logs of long runs
+*.log
+
 # Python
 __pycache__/
 *.egg-info/
