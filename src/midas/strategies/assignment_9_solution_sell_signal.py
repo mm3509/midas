@@ -30,7 +30,7 @@ def sell_signal(prices, min_window, min_annual_return, recovery=None):
             reference = prices[i - min_window]
             window = min_window
         elif recovery == RECOVERY_SINCE_BUY:
-            reference = prices[i]
+            reference = prices[0]
             window = i
         else:
             assert False, "unknown recovery type: " + recovery
