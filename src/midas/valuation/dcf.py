@@ -8,10 +8,11 @@ them as arguments.
 
 The downloads are cached (midas.data.yahoo), so running the model again is fast.
 
-To avoid look-ahead bias, the model uses only what investors knew on as_of_date:
-annual reports published by then (REPORTING_LAG_DAYS after the fiscal year end),
-and stock prices before that date. Yahoo Finance gives only about 4 years of annual
-statements, so an early as_of_date leaves too few years.
+To avoid look-ahead bias, the model uses only what investors knew on as_of_date: the
+fiscal years whose 10-K was filed before that date (the filing dates come from the SEC),
+and stock prices before that date. For a company without 10-K filings at the SEC (e.g. a
+foreign company), a fiscal year counts REPORTING_LAG_DAYS after its end. Yahoo Finance
+gives only about 4 years of annual statements, so an early as_of_date leaves too few years.
 
 Usage: python dcf.py NVDA 2026-01-01
 """
@@ -22,10 +23,11 @@ import numpy as np
 import pandas as pd
 
 from midas.data import yahoo
+from midas.data.edgar import load_10k_filing_dates, ticker_to_cik
+from midas.utils import DAYS_IN_YEAR, convert_interest_rate
 
 # Constants (lectures 7 to 10)
 CAPM_YEARS = 5
-DAYS_IN_YEAR = 252
 US_GDP_GROWTH = 0.04
 RISK_FREE_ANNUAL = 0.04
 TAX_RATE = 0.21
@@ -34,8 +36,12 @@ YEAR_RANGE = list(range(1, NUM_YEARS + 1))
 YEARS_SERIES = pd.Series(YEAR_RANGE, index=YEAR_RANGE)
 MARKET_TICKER = "^GSPC"
 
-# An annual report is filed within about 60 to 90 days after the fiscal year end.
+# Without a 10-K filing date: an annual report is filed within about 60 to 90 days after
+# the fiscal year end.
 REPORTING_LAG_DAYS = 90
+# Yahoo Finance dates fiscal years at the end of the month, the SEC at the actual last day,
+# e.g. 2026-01-31 and 2026-01-25 for NVDA (fiscal years ending on the last Sunday of January).
+MATCH_DAYS = 15
 
 # Financial statement line names (lecture 7)
 EBIT_NAME = "EBIT"
@@ -52,20 +58,6 @@ SCALE_STEPS = 10
 
 
 
-def convert_interest_rate(r1, days1, days2):
-    """
-    Assignment 1: converts an interest rate over days1 days to one over days2 days.
-
-    >>> round(convert_interest_rate(0.04, 252, 1), 6)
-    0.000156
-    >>> convert_interest_rate(0.04, 252, 252)
-    0.04
-    """
-    if days1 == days2:
-        return r1
-    return (1 + r1) ** (days2 / days1) - 1
-
-
 def download_prices(ticker, as_of_date):
     """Daily prices over the CAPM_YEARS years before as_of_date (excluded)."""
     end = pd.Timestamp(as_of_date)
@@ -73,17 +65,41 @@ def download_prices(ticker, as_of_date):
     return yahoo.load_prices(ticker, start.date(), end.date())
 
 
+def is_available(fiscal_year_end, filing_dates, as_of_date):
+    """
+    True if the annual report for fiscal_year_end was filed before as_of_date, according
+    to filing_dates, the list of (report date, filing date) of the company's 10-K filings.
+
+    >>> filing_dates = [(pd.Timestamp("2025-09-27"), pd.Timestamp("2025-10-31"))]
+    >>> is_available(pd.Timestamp("2025-09-27"), filing_dates, pd.Timestamp("2025-11-01"))
+    True
+    >>> is_available(pd.Timestamp("2025-09-27"), filing_dates, pd.Timestamp("2025-10-31"))
+    False
+    >>> is_available(pd.Timestamp("2024-12-31"), [], pd.Timestamp("2025-04-01"))  # no filing date: 90 days
+    True
+    """
+    for report_date, filing_date in filing_dates:
+        if abs((report_date - fiscal_year_end).days) <= MATCH_DAYS:
+            return filing_date < as_of_date
+    return fiscal_year_end + pd.Timedelta(days=REPORTING_LAG_DAYS) <= as_of_date
+
+
 def load_statements_as_of(ticker, as_of_date):
     """
     The income statement, cash flow statement, and balance sheet of ticker, one row per
-    fiscal year, keeping only the annual reports published before as_of_date.
+    fiscal year, keeping only the fiscal years whose 10-K was filed before as_of_date.
     """
-    last_fiscal_year_end = pd.Timestamp(as_of_date) - pd.Timedelta(days=REPORTING_LAG_DAYS)
+    as_of_date = pd.Timestamp(as_of_date)
+    cik = ticker_to_cik(ticker)
+    filing_dates = [] if cik is None else load_10k_filing_dates(cik)
     statements = yahoo.load_statements(ticker)
     fixed = []
     for name in ["financials", "cashflow", "balance_sheet"]:
         statement = statements[name].T.sort_index()
-        fixed.append(statement[statement.index <= last_fiscal_year_end])
+        available = []
+        for fiscal_year_end in statement.index:
+            available.append(is_available(fiscal_year_end, filing_dates, as_of_date))
+        fixed.append(statement[available])
     return fixed
 
 

@@ -8,12 +8,17 @@ current tickers: a delisted company is not in it, and a reused ticker (e.g. FB, 
 ETF) points to its current owner. It also has preferred shares, warrants, and funds:
 yahoo.py keeps only the equities.
 
-download_latest() and download_all_latest() save 10-K and 10-Q filings to
-cache/filings/<form>/<cik>_<report date>_<form>.htm.
+The download functions save 10-K and 10-Q filings to
+<FILINGS_DIR>/<form>/<cik>_<report date>_<filing date>_<form>.htm: the report date is the end
+of the fiscal year or quarter, and the filing date is when investors could read it. FILINGS_DIR is cache/filings, or the
+folder in the variable MIDAS_FILINGS_DIR of the .env file (e.g. on an external drive:
+the filings of all public companies take tens of gigabytes).
 
 Usage:
-    python edgar.py tickers    # download company_tickers.csv
-    python edgar.py sp500      # download the latest 2 10-K and 10-Q of the S&P 500
+    python edgar.py tickers                # download company_tickers.csv
+    python edgar.py sp500                  # the latest 2 10-K and 10-Q of the S&P 500
+    python edgar.py all [start_date]       # all 10-K and 10-Q filed since start_date (default:
+                                           # 2 years ago) by the companies of yahoo.equity_tickers.csv
 """
 
 import json
@@ -25,11 +30,14 @@ from pathlib import Path
 
 import pandas as pd
 import requests
+from dotenv import load_dotenv
 
 THIS_DIR = Path(__file__).resolve().parent
 TICKERS_PATH = THIS_DIR / "company_tickers.csv"
-CACHE_DIR = Path(__file__).resolve().parents[3] / "cache"
-FILINGS_DIR = CACHE_DIR / "filings"
+REPO_DIR = Path(__file__).resolve().parents[3]
+CACHE_DIR = REPO_DIR / "cache"
+load_dotenv(REPO_DIR / ".env")
+FILINGS_DIR = Path(os.getenv("MIDAS_FILINGS_DIR", CACHE_DIR / "filings"))
 SP500_CIKS_PATH = THIS_DIR / "sp500_ciks.csv"
 
 # The SEC requires a User-Agent with a name and an email, and at most 10 requests per second.
@@ -116,7 +124,7 @@ def helper_save_filing(cik, filing):
     output_dir.mkdir(parents=True, exist_ok=True)
 
     extension = Path(filing["primary_document"]).suffix
-    path = output_dir / f"{cik}_{filing['report_date']}_{form}{extension}"
+    path = output_dir / f"{cik}_{filing['report_date']}_{filing['filing_date']}_{form}{extension}"
     if path.exists():
         return path
 
@@ -241,7 +249,7 @@ def download_all_latest(ciks, forms=FORMS, num_filings=NUM_FILINGS):
     random.shuffle(ciks)
     failed = []
     for i in range(len(ciks)):
-        free_gb = shutil.disk_usage(FILINGS_DIR.parent).free / 1e9
+        free_gb = shutil.disk_usage(FILINGS_DIR).free / 1e9
         if free_gb < MIN_FREE_GB:
             print(f"Stopping: only {free_gb:.1f} GB free on disk")
             break
@@ -257,6 +265,73 @@ def download_all_latest(ciks, forms=FORMS, num_filings=NUM_FILINGS):
     return failed
 
 
+def download_since(cik, forms, start_date):
+    """
+    Saves every filing of each form in forms filed on or after start_date (e.g. "2024-11-20"),
+    and returns the list of saved paths. Amendments (e.g. 10-K/A) are not included.
+    """
+    # The recent filings cover at least a year; older filings are in extra files.
+    filings = list_filings(cik, include_older=False)
+    if filings and filings[-1]["filing_date"] > start_date:
+        filings = list_filings(cik, include_older=True)
+    paths = []
+    for filing in filings:
+        if filing["form"] in forms and filing["report_date"] and filing["filing_date"] >= start_date:
+            paths.append(helper_save_filing(cik, filing))
+    return paths
+
+
+def download_all_since(ciks, start_date, forms=FORMS):
+    """
+    Saves every filing of each form filed since start_date, for every CIK. Files already on
+    disk are skipped, so this can be stopped (Ctrl-C) and restarted; a restart only lists
+    the filings of the companies again (one request each). Returns the CIKs that failed.
+    """
+    helper_remove_partial_files(forms)
+    ciks = list(ciks)
+    failed = []
+    for i in range(len(ciks)):
+        free_gb = shutil.disk_usage(FILINGS_DIR).free / 1e9
+        if free_gb < MIN_FREE_GB:
+            print(f"Stopping: only {free_gb:.1f} GB free on disk")
+            break
+        print(f"{time.strftime('%H:%M:%S')} Company {i + 1}/{len(ciks)}: CIK {ciks[i]}", flush=True)
+        try:
+            download_since(int(ciks[i]), forms, start_date)
+        except Exception as error:
+            # After all retries, move on to the next company.
+            print(f"Failed for CIK {ciks[i]}: {error}")
+            failed.append(ciks[i])
+    return failed
+
+
+def load_10k_filing_dates(cik):
+    """
+    Returns the list of (report date, filing date) of the 10-K filings of cik, from the
+    SEC's list of its filings; the first filing for each report date (not the amendments).
+    Saved to cache/sec_10k_filing_dates/<cik>.json: delete the folder to see new filings.
+    """
+    path = CACHE_DIR / "sec_10k_filing_dates" / f"{cik}.json"
+    if path.exists():
+        with open(path) as f:
+            pairs = json.load(f)
+    else:
+        filings = list_filings(cik, include_older=False)
+        # Banks and other large filers can have years of filings in the older files.
+        five_years_ago = (pd.Timestamp.today() - pd.DateOffset(years=5)).strftime("%Y-%m-%d")
+        if filings and filings[-1]["filing_date"] > five_years_ago:
+            filings = list_filings(cik, include_older=True)
+        first_filing = {}
+        for filing in filings:  # from the most recent filing: the last one seen is the first filed
+            if filing["form"] == "10-K" and filing["report_date"]:
+                first_filing[filing["report_date"]] = filing["filing_date"]
+        pairs = sorted(first_filing.items())
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(pairs, f)
+    return [(pd.Timestamp(report_date), pd.Timestamp(filing_date)) for report_date, filing_date in pairs]
+
+
 def load_sp500_ciks():
     """
     The CIKs of the S&P 500 companies, from Wikipedia on 2026-11-15 (sp500_ciks.csv).
@@ -269,7 +344,14 @@ def load_sp500_ciks():
 if "__main__" == __name__:
     import sys
 
-    if len(sys.argv) > 1 and sys.argv[1] == "sp500":
+    FILINGS_DIR.mkdir(parents=True, exist_ok=True)
+    if len(sys.argv) > 1 and sys.argv[1] == "all":
+        from midas.data.yahoo import load_equity_tickers
+
+        two_years_ago = (pd.Timestamp.today() - pd.DateOffset(years=2)).strftime("%Y-%m-%d")
+        start_date = sys.argv[2] if len(sys.argv) > 2 else two_years_ago
+        print(f"Done. Failed CIKs: {download_all_since(load_equity_tickers()['cik'], start_date)}")
+    elif len(sys.argv) > 1 and sys.argv[1] == "sp500":
         print(f"Done. Failed CIKs: {download_all_latest(load_sp500_ciks())}")
     elif len(sys.argv) > 1 and sys.argv[1] == "tickers":
         download_company_tickers()

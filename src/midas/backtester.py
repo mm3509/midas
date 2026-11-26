@@ -10,15 +10,24 @@ returns, divided by the sum of the long positions, so that:
   lectures;
 - a long-short strategy with N positions of 1 and N of -1 earns the average return of its
   longs minus the average return of its shorts.
-The weights are reset to equal every day (daily rebalancing).
+The weights are reset to equal every day (daily rebalancing). On a day without positions,
+the strategy is out of the market and its return is 0.
+
+If a strategy is in the market less than MIN_TIME_IN_MARKET of the days, print_results also
+prints the metrics of its spells (runs of consecutive days in the market): their durations,
+with a histogram, their returns, and the metrics of the days in the market only.
 
 Usage: see examples/lazy_prices.py
 """
 
+import matplotlib.pyplot as plt
 import pandas as pd
 
 from midas.data import yahoo
-from midas.valuation.dcf import DAYS_IN_YEAR, convert_interest_rate
+from midas.utils import DAYS_IN_YEAR, convert_interest_rate
+
+# Below this share of days in the market, print_results adds the metrics of the spells
+MIN_TIME_IN_MARKET = 0.5
 
 
 def daily_returns(prices):
@@ -44,6 +53,7 @@ class BacktestMetrics:
         self.compute_st_dev()
         self.compute_annual_return()
         self.compute_max_drawdown()
+        self.compute_sharpe_ratio()
 
     def compute_total_return(self):
         self.total_return = (1 + self.returns.fillna(0)).prod() - 1
@@ -54,6 +64,20 @@ class BacktestMetrics:
 
     def compute_annual_return(self):
         self.annual_return = convert_interest_rate(self.total_return, len(self.returns.index), DAYS_IN_YEAR)
+
+    def compute_sharpe_ratio(self):
+        """
+        Annualized, from daily returns, with a risk-free rate of 0.
+        >>> metrics = BacktestMetrics()
+        >>> metrics.set_returns(pd.Series([0.01, -0.01, 0.02, 0.00]))
+        >>> print(f"{metrics.sharpe_ratio:.2f}")
+        6.15
+        """
+        daily_st_dev = self.returns.std()
+        if daily_st_dev == 0:
+            self.sharpe_ratio = float("nan")  # constant returns: no risk to divide by
+            return
+        self.sharpe_ratio = self.returns.mean() / daily_st_dev * (DAYS_IN_YEAR ** 0.5)
 
     def compute_max_drawdown(self):
         """
@@ -82,6 +106,72 @@ class BacktestMetrics:
         print(f"Annual return: {self.annual_return:.1%}")
         print(f"Annual st-dev: {self.annual_st_dev:.1%}")
         print(f"Maximum drawdown: {self.max_drawdown:.1%}")
+        print(f"Sharpe ratio: {self.sharpe_ratio:.2f}")
+
+
+def find_spells(in_market):
+    """
+    First and last day (both included) of each run of consecutive days in the market.
+    >>> find_spells([False, True, True, False, True])
+    [[1, 2], [4, 4]]
+    >>> find_spells([False, False])
+    []
+    """
+    spells = []
+    start = None
+    for i in range(len(in_market)):
+        if in_market[i] and start is None:
+            start = i
+        if not in_market[i] and start is not None:
+            spells.append([start, i - 1])
+            start = None
+    if start is not None:
+        spells.append([start, len(in_market) - 1])
+    return spells
+
+
+class SpellMetrics:
+    def set_returns(self, returns, in_market):
+        """
+        >>> spell_metrics = SpellMetrics()
+        >>> returns = pd.Series([0, 0.10, 0.10, 0, -0.05])
+        >>> spell_metrics.set_returns(returns, [False, True, True, False, True])
+        >>> spell_metrics.durations
+        [2, 1]
+        >>> [round(float(r), 4) for r in spell_metrics.spell_returns]
+        [0.21, -0.05]
+        >>> spell_metrics.in_market_metrics.returns.tolist()
+        [0.1, 0.1, -0.05]
+        """
+        self.spells = find_spells(list(in_market))
+        self.durations = []
+        self.spell_returns = []
+        for spell in self.spells:
+            spell_daily_returns = returns.iloc[spell[0]:spell[1] + 1]
+            self.durations.append(spell[1] - spell[0] + 1)
+            self.spell_returns.append((1 + spell_daily_returns).prod() - 1)
+        self.in_market_metrics = BacktestMetrics()
+        self.in_market_metrics.set_returns(returns[list(in_market)])
+
+    def print_metrics(self):
+        durations = pd.Series(self.durations, dtype=float)
+        spell_returns = pd.Series(self.spell_returns, dtype=float)
+        print(f"Spells in the market: {len(self.spells)}")
+        if not self.spells:
+            return
+        print(f"Duration in days: mean {durations.mean():.1f}, median {durations.median():.0f}, "
+              f"min {durations.min():.0f}, max {durations.max():.0f}")
+        print(f"Return per spell: mean {spell_returns.mean():.2%}, median {spell_returns.median():.2%}, "
+              f"positive in {(spell_returns > 0).mean():.1%} of the spells")
+        print("Days in the market only (annualized as if in the market every day):")
+        self.in_market_metrics.print_metrics()
+
+    def plot_durations(self):
+        fig, ax = plt.subplots(figsize=(10, 5))
+        ax.hist(self.durations, bins=30)
+        ax.set(xlabel="Duration of the spell (trading days)", ylabel="Number of spells",
+               title=f"Durations of the {len(self.spells)} spells in the market (benchmark: {self.benchmark_ticker})")
+        plt.show()
 
 
 class Backtester:
@@ -115,8 +205,15 @@ class Backtester:
         multiple_returns = self.positions * self.individual_returns  # Broadcasting
         long_positions = self.positions[self.positions > 0].sum(axis=1)
         strategy_returns = multiple_returns.sum(axis=1) / long_positions
+        # Out of the market (no position), the return is 0, not missing
+        self.in_market = self.positions.abs().sum(axis=1) > 0
+        strategy_returns = strategy_returns.where(self.in_market, 0)
         self.strategy_metrics = BacktestMetrics()
         self.strategy_metrics.set_returns(strategy_returns)
+        self.time_in_market = self.in_market.mean()
+        self.spell_metrics = SpellMetrics()
+        self.spell_metrics.benchmark_ticker = self.benchmark_ticker
+        self.spell_metrics.set_returns(strategy_returns, self.in_market)
 
     def compute_benchmark_returns(self):
         benchmark_prices = helper_download_prices([self.benchmark_ticker], self.start, self.end)
@@ -130,8 +227,16 @@ class Backtester:
         self.compute_strategy_returns()
 
     def print_results(self):
+        print("*" * 80)
         print("Strategy results:")
         self.strategy_metrics.print_metrics()
+        print(f"Time in market: {self.time_in_market:.1%}")
+        if self.time_in_market < MIN_TIME_IN_MARKET:
+            self.spell_metrics.print_metrics()
+            if self.spell_metrics.spells:
+                self.spell_metrics.plot_durations()
+
         if self.run_benchmark:
+            print("*" * 80)
             print(f"Benchmark results ({self.benchmark_ticker}):")
             self.benchmark_metrics.print_metrics()

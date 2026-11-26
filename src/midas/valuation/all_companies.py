@@ -25,7 +25,8 @@ SECONDS_AFTER_RATE_LIMIT = 300
 VALUATION_FUNCTIONS = {"dcf": value_company, "financial": value_financial_company}
 
 
-def value_all_companies(as_of_date):
+def value_all_companies(as_of_date, ciks=None):
+    """Values every equity, or only those whose CIK is in ciks (a list or a set)."""
     CACHE_DIR.mkdir(exist_ok=True)
     path = CACHE_DIR / f"valuations_{as_of_date}.csv"
     done = set()
@@ -33,6 +34,8 @@ def value_all_companies(as_of_date):
         done = set(pd.read_csv(path, dtype={"ticker": str}, keep_default_na=False)["ticker"])
 
     companies = load_equity_tickers()
+    if ciks is not None:
+        companies = companies[companies["cik"].isin(set(ciks))]
     for i in range(len(companies)):
         ticker = companies["ticker"].iloc[i]
         if ticker in done:

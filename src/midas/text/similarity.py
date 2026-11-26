@@ -1,7 +1,8 @@
 """
-Measures of textual similarity (lectures 17 and 18): Jaccard, cosine, and edit distance.
+Measures of textual similarity (lectures 17 and 18): Jaccard, cosine, diff, and edit distance.
 """
 
+import difflib
 import math
 import re
 
@@ -98,3 +99,27 @@ def edit_distance(text1, text2):
     1
     """
     return nltk.edit_distance(helper_text_to_sentence_list(text1), helper_text_to_sentence_list(text2))
+
+
+def diff_difference(text1, text2):
+    """
+    The difference between two texts with the diff tool, as in lecture 17: the number of
+    words added, deleted, or replaced, divided by the average length of the two texts.
+
+    >>> round(diff_difference("We expect demand to increase.", "We expect worldwide demand to increase."), 4)
+    0.1818
+    >>> diff_difference("We expect demand to increase.", "We expect demand to increase.")
+    0.0
+    """
+    words1 = helper_text_to_word_list(text1)
+    words2 = helper_text_to_word_list(text2)
+    matcher = difflib.SequenceMatcher(None, words1, words2, autojunk=False)
+    changes = 0
+    for operation, start1, end1, start2, end2 in matcher.get_opcodes():
+        if operation == "insert":
+            changes += end2 - start2
+        elif operation == "delete":
+            changes += end1 - start1
+        elif operation == "replace":
+            changes += max(end1 - start1, end2 - start2)
+    return changes / ((len(words1) + len(words2)) / 2)
