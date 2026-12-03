@@ -3,21 +3,27 @@ The backtester of the B9156 lectures (backtester15.py), with prices from Yahoo F
 through midas.data.yahoo (cached).
 
 A strategy is an object with a method generate_positions(prices) that returns a DataFrame
-of positions with the same index and columns as prices: e.g. 1 to hold a stock, -1 to
-short it, 0 otherwise. Each day, the strategy return is the sum of the positions times the
-returns, divided by the sum of the long positions, so that:
-- a long-only strategy with positions of 1 holds its stocks in equal weights, as in the
-  lectures;
-- a long-short strategy with N positions of 1 and N of -1 earns the average return of its
-  longs minus the average return of its shorts.
-The weights are reset to equal every day (daily rebalancing). On a day without positions,
-the strategy is out of the market and its return is 0.
+of weights with the same index and columns as prices: the share of the portfolio in each
+stock, negative for a short. Each day, the strategy return is the sum of the weights times
+the returns, with no rescaling: the rest of the portfolio (1 minus the sum of the long
+weights) is in cash, with a return of 0. For example:
+- one stock with a weight of 1 is fully invested in it;
+- 10 slots of 1/10, of which 7 are filled, is 70% invested and 30% in cash;
+- a long-short strategy with N weights of 1/N and N of -1/N earns the average return of
+  its longs minus the average return of its shorts.
+The weights are reset every day (daily rebalancing). On a day without positions, the
+strategy is out of the market and its return is 0.
 
 If a strategy is in the market less than MIN_TIME_IN_MARKET of the days, print_results also
 prints the metrics of its spells (runs of consecutive days in the market): their durations,
 with a histogram, their returns, and the metrics of the days in the market only.
 
-Usage: see examples/lazy_prices.py
+Usage, in one line: the backtest runs and prints its results when the Backtester is created.
+    Backtester(strategy, returns=daily_returns)               # returns from e.g. CRSP
+    Backtester(strategy, prices=prices)                       # prices from e.g. Excel
+    Backtester(strategy, tickers=["AAPL"], start="2025-01-01", end="2025-12-31")  # Yahoo Finance
+The benchmark is the SP500 by default: pass benchmark=None to skip it. The previous version,
+with set_strategy, set_benchmark, load_prices_from_yahoo, and run, is in backtester_v1.py.
 """
 
 import matplotlib.pyplot as plt
@@ -27,7 +33,8 @@ from midas.data import yahoo
 from midas.utils import DAYS_IN_YEAR, convert_interest_rate
 
 # Below this share of days in the market, print_results adds the metrics of the spells
-MIN_TIME_IN_MARKET = 0.5
+MIN_TIME_IN_MARKET = 0.2
+SP500 = "^GSPC"  # the default benchmark, on Yahoo Finance
 
 
 def daily_returns(prices):
@@ -176,35 +183,92 @@ class SpellMetrics:
 
 class Backtester:
 
-    def set_benchmark(self, ticker):
-        self.benchmark_ticker = ticker
+    def __init__(self, strategy, returns=None, prices=None, tickers=None, start=None, end=None,
+                 benchmark=SP500, verbose=True):
+        """
+        Runs the backtest of strategy, either an object with a method generate_positions(prices)
+        or a function strategy(prices), both returning the positions. Exactly one source of data:
+        - returns: daily returns, one column per stock, one row per day (e.g. from CRSP);
+        - prices: daily prices, one column per stock, one row per day (e.g. from Excel);
+        - tickers, start, and end: daily prices from Yahoo Finance, both dates included.
+        start and end default to the first and last days of the data.
+        benchmark: a Yahoo Finance ticker, the SP500 by default, or None for no benchmark.
+        verbose: if True, prints the results.
 
-    def set_strategy(self, strategy):
-        self.strategy = strategy
+        >>> class HoldA:
+        ...     def generate_positions(self, prices):
+        ...         return pd.DataFrame({"A": [1, 1, 1]}, index=prices.index)
+        >>> prices = pd.DataFrame({"A": [100, 110, 99]}, index=pd.date_range("2025-01-02", periods=3))
+        >>> backtester = Backtester(HoldA(), prices=prices, benchmark=None, verbose=False)
+        >>> print(f"{backtester.strategy_metrics.total_return:.1%}")
+        -1.0%
+        >>> Backtester(HoldA(), returns=daily_returns(prices), benchmark=None, verbose=False).start
+        '2025-01-02'
 
-    def load_prices_from_yahoo(self, tickers, start, end):
+        The same strategy as a function:
+        >>> def hold_a(prices):
+        ...     return pd.DataFrame({"A": [1, 1, 1]}, index=prices.index)
+        >>> backtester = Backtester(hold_a, prices=prices, benchmark=None, verbose=False)
+        >>> print(f"{backtester.strategy_metrics.total_return:.1%}")
+        -1.0%
+        """
+        if returns is not None:
+            self.individual_returns = returns
+            self.prices = (1 + returns).cumprod()  # a price index, for the strategy
+        elif prices is not None:
+            self.prices = prices
+            self.individual_returns = daily_returns(prices)
+        elif tickers is not None:
+            self.prices = helper_download_prices(tickers, start, end)
+            self.individual_returns = daily_returns(self.prices)
+        else:
+            raise ValueError("Pass returns, prices, or tickers with start and end")
+
+        if start is None:
+            start = str(self.prices.index[0].date())
+        if end is None:
+            end = str(self.prices.index[-1].date())
         self.start = start
         self.end = end
-        self.prices = helper_download_prices(tickers, start, end)
-        self.individual_returns = daily_returns(self.prices)
+        self.strategy = strategy
+        self.benchmark_ticker = benchmark
+
+        if self.benchmark_ticker is not None:
+            self.compute_benchmark_returns()
+        self.compute_strategy_returns()
+        if verbose:
+            self.print_results()
 
     def compute_strategy_returns(self):
         """
-        >>> backtester = Backtester()
+        >>> backtester = Backtester.__new__(Backtester)  # without running __init__
         >>> backtester.prices = pd.DataFrame({"A": [100, 110], "B": [100, 95]})
         >>> backtester.individual_returns = daily_returns(backtester.prices)
         >>> class LongAShortB:
         ...     def generate_positions(self, prices):
         ...         return pd.DataFrame({"A": [1, 1], "B": [-1, -1]}, index=prices.index)
-        >>> backtester.set_strategy(LongAShortB())
+        >>> backtester.strategy = LongAShortB()
+        >>> backtester.benchmark_ticker = None
         >>> backtester.compute_strategy_returns()
         >>> print(f"{backtester.strategy_metrics.total_return:.1%}")
         15.0%
+
+        Half in A, half in cash: half of A's return of 10%:
+        >>> class HalfA:
+        ...     def generate_positions(self, prices):
+        ...         return pd.DataFrame({"A": [0.5, 0.5], "B": [0, 0]}, index=prices.index)
+        >>> backtester.strategy = HalfA()
+        >>> backtester.compute_strategy_returns()
+        >>> print(f"{backtester.strategy_metrics.total_return:.1%}")
+        5.0%
         """
-        self.positions = self.strategy.generate_positions(self.prices)
+        if hasattr(self.strategy, "generate_positions"):  # an object, e.g. of a class
+            self.positions = self.strategy.generate_positions(self.prices)
+        else:  # a function: prices in, positions out
+            self.positions = self.strategy(self.prices)
         multiple_returns = self.positions * self.individual_returns  # Broadcasting
-        long_positions = self.positions[self.positions > 0].sum(axis=1)
-        strategy_returns = multiple_returns.sum(axis=1) / long_positions
+        # No rescaling by the sum of the positions: what is not invested is in cash
+        strategy_returns = multiple_returns.sum(axis=1)
         # Out of the market (no position), the return is 0, not missing
         self.in_market = self.positions.abs().sum(axis=1) > 0
         strategy_returns = strategy_returns.where(self.in_market, 0)
@@ -220,12 +284,6 @@ class Backtester:
         self.benchmark_metrics = BacktestMetrics()
         self.benchmark_metrics.set_returns(daily_returns(benchmark_prices[self.benchmark_ticker]))
 
-    def run(self, run_benchmark=True):
-        self.run_benchmark = run_benchmark
-        if self.run_benchmark:
-            self.compute_benchmark_returns()
-        self.compute_strategy_returns()
-
     def print_results(self):
         print("*" * 80)
         print("Strategy results:")
@@ -236,7 +294,7 @@ class Backtester:
             if self.spell_metrics.spells:
                 self.spell_metrics.plot_durations()
 
-        if self.run_benchmark:
+        if self.benchmark_ticker is not None:
             print("*" * 80)
             print(f"Benchmark results ({self.benchmark_ticker}):")
             self.benchmark_metrics.print_metrics()

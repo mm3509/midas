@@ -20,3 +20,7 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .venv/
+
+# Jupyter
+.ipynb_checkpoints/
+src/midas/strategies/ycombinator.json

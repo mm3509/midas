@@ -16,7 +16,9 @@ is never extracted again:
 - each risk_factors_vN.py retries, with its rules, the filings that earlier versions did
   not solve.
 
-Usage: python risk_factors.py    # on all the processor's cores
+Usage (on all the processor's cores):
+    python risk_factors.py                  # every new filing
+    python risk_factors.py 10-K 2013 2025   # only the new 10-K filed from 2013 to 2025
 """
 
 import importlib
@@ -95,7 +97,7 @@ def extract_one(task):
 
 def run_extraction(version_module, filing_paths):
     """Extracts the filings in parallel and records them in status.csv; returns the number found."""
-    tasks = [(version_module, path) for path in filing_paths]
+    tasks = [(version_module, path) for path in helper_most_recent_first(filing_paths)]
     found = 0
     with open(STATUS_PATH, "a") as status_file, ProcessPoolExecutor() as executor:
         for i, (name, version, words) in enumerate(executor.map(extract_one, tasks, chunksize=20)):
@@ -107,10 +109,38 @@ def run_extraction(version_module, filing_paths):
     return found
 
 
-def extract_new_filings(forms=FORMS):
-    """Extracts, with the latest version, the filings that no version has tried yet."""
+def helper_most_recent_first(filing_paths):
+    """
+    The paths sorted by filing date, the most recent first: if a run stops, the recent years are complete.
+    >>> paths = [Path("1_2016-12-31_2017-02-20_10-K.htm"), Path("2_2024-12-31_2025-02-18_10-K.htm"),
+    ...          Path("3_2020-06-30_2020-08-28_10-K.htm")]
+    >>> [path.name[0] for path in helper_most_recent_first(paths)]
+    ['2', '3', '1']
+    """
+    return sorted(filing_paths, key=lambda path: path.stem.split("_")[2], reverse=True)
+
+
+def helper_filing_year(name):
+    """
+    >>> helper_filing_year("797468_2025-12-31_2026-02-18_10-K")
+    2026
+    """
+    return int(name.split("_")[2][:4])
+
+
+def extract_new_filings(forms=FORMS, first_year=None, last_year=None):
+    """
+    Extracts, with the latest version, the filings that no version has tried yet, filed from
+    first_year to last_year (both included; None for no limit).
+    """
     status = load_status()
-    paths = [path for name, path in helper_filing_paths(forms).items() if name not in status]
+    paths = []
+    for name, path in helper_filing_paths(forms).items():
+        if name in status:
+            continue
+        year = helper_filing_year(name)
+        if (first_year is None or year >= first_year) and (last_year is None or year <= last_year):
+            paths.append(path)
     print(f"{len(paths)} new filings")
     return run_extraction(LATEST_VERSION, paths)
 
@@ -127,5 +157,10 @@ def retry_failed(version_module, version, forms=FORMS):
 
 
 if "__main__" == __name__:
-    found = extract_new_filings()
+    import sys
+
+    if len(sys.argv) > 1:
+        found = extract_new_filings([sys.argv[1]], int(sys.argv[2]), int(sys.argv[3]))
+    else:
+        found = extract_new_filings()
     print(f"Done: {found} sections found")

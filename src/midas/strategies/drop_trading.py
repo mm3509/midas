@@ -8,19 +8,16 @@ Usage, from ~/code/midas: PYTHONPATH=src python src/midas/strategies/drop_tradin
 
 import pandas as pd
 
-from midas.strategies.assignment_8_solution_drop_signal import buy_signal, helper_window_max_drawdown
+from midas.data import crsp, sp500
+from midas.strategies.assignment_8_solution_drop_signal import buy_signal, helper_compute_max_drawdown
 from midas.strategies.assignment_9_solution_sell_signal import sell_signal, RECOVERY_TRAILING_WINDOW, RECOVERY_SINCE_BUY
 
 # Buy signal: a drop of more than LONG_MIN_DRAWDOWN over LONG_WINDOW days, which
 # stabilized, with a drawdown below SHORT_MAX_DRAWDOWN over the last SHORT_WINDOW days
 LONG_WINDOW = 20
-LONG_MIN_DRAWDOWN = 0.15
+LONG_MIN_DRAWDOWN = 0.1
 SHORT_WINDOW = LONG_WINDOW // 4  # an integer, to slice the prices
 SHORT_MAX_DRAWDOWN = LONG_MIN_DRAWDOWN / 5
-
-# Buy signal for several stocks: an excess drop, i.e. the drawdown of the stock minus the
-# drawdown of the market over LONG_WINDOW days, above LONG_MIN_EXCESS_DRAWDOWN
-LONG_MIN_EXCESS_DRAWDOWN = 0.15
 
 # Sell signal: an annualized return above MIN_ANNUAL_RETURN over the last MIN_HOLDING_WINDOW days
 MIN_HOLDING_WINDOW = 5
@@ -40,13 +37,12 @@ MARKET = SP500
 START = "1980-01-01"
 END = "2025-12-31"  # included
 
-# Companies funded by Y Combinator, with the Yahoo Finance ticker of the public ones
-# Public companies funded by Y Combinator, from ycombinator.json. Excluded: CLVR (Clever
-# Leaves, not clever.com; corrupt prices), NRIX (Nurix, not nurx.com), GENI (Genius Sports,
-# not genius.com), AI.TO (Atrium Mortgage, not atrium.co), MZ and GOAT (no prices: private).
-YCOMBINATOR_TICKERS = ["ABNB", "CART", "DASH", "DBX", "DNA", "COIN", "RDDT", "GTLB", "RGTI",
-                       "AMPL", "PD", "WEAV"]
-YCOMBINATOR_START = "2018-01-01"
+# SP500 stocks from CRSP: always NUM_STOCKS stocks, those with the largest drops. CRSP's
+# daily returns start on 2006-12-08: the first LONG_WINDOW days only compute the signals.
+NUM_STOCKS = 10
+# After a sale, a stock cannot be bought again on that day nor the next BLOCK_DAYS days
+BLOCK_DAYS = 5
+SP500_STOCKS_START = "2006-12-08"
 
 
 def helper_find_first_true(signal):
@@ -124,102 +120,106 @@ def helper_holding_period(prices, i, long_window, min_holding_window, min_annual
     return holding_period
 
 
-def excess_buy_signal(prices, market_prices, long_window, long_min_excess_drawdown,
-                      short_window, short_max_drawdown):
+def rolling_max_drawdown(prices, window):
     """
-    Like buy_signal, but the drop is in excess of the market's: the drawdown of the stock
-    minus the drawdown of the market over the long window must exceed long_min_excess_drawdown.
-    The stabilization criterion is unchanged.
-
-    A flat market: the excess drop is the drop of the stock, as in buy_signal:
-    >>> excess_buy_signal([100, 90, 80, 79, 79.5], [100] * 5, 4, 0.1, 2, 0.02)
-    [False, False, False, True, True]
-
-    The market drops as much as the stock: no excess drop, no buy:
-    >>> excess_buy_signal([100, 90, 80, 79, 79.5], [100, 90, 80, 79, 79.5], 4, 0.1, 2, 0.02)
-    [False, False, False, False, False]
-
-    The stock drops 21%, the market 15%: an excess drop of 6%, below 10%:
-    >>> excess_buy_signal([100, 90, 80, 79, 79.5], [100, 95, 85, 86, 86], 4, 0.1, 2, 0.02)
-    [False, False, False, False, False]
+    Maximum drawdown over the window days that end on each day, for each column of prices;
+    missing (NaN) until the window is full, or if a price is missing in the window.
+    >>> prices = pd.DataFrame({"A": [100, 90, 95, 80]})
+    >>> rolling_max_drawdown(prices, 2)["A"].round(3).tolist()
+    [nan, 0.1, 0.0, 0.158]
     """
-    signal = []
-    for i in range(len(prices)):
-        if i < long_window - 1:
-            signal.append(False)
-            continue
-        excess_drawdown = (helper_window_max_drawdown(prices, i, long_window)
-                           - helper_window_max_drawdown(market_prices, i, long_window))
-        dropped = long_min_excess_drawdown < excess_drawdown
-        stabilized = helper_window_max_drawdown(prices, i, short_window) < short_max_drawdown
-        signal.append(dropped and stabilized)
-    return signal
+    return prices.rolling(window).apply(helper_compute_max_drawdown, raw=True)
 
 
-def helper_first_stock_to_buy(prices, buy, i):
-    """
-    The first stock, in the order of the columns of prices, with a buy signal and a price on day i.
-    >>> prices = pd.DataFrame({"A": [100, 100], "B": [100, 90], "C": [100, 80]})
-    >>> helper_first_stock_to_buy(prices, {"A": [False, False], "B": [False, True], "C": [False, True]}, 1)
-    'B'
-    >>> print(helper_first_stock_to_buy(prices, {"A": [False, False], "B": [False, True], "C": [False, True]}, 0))
-    None
-    """
-    for column in prices.columns:
-        if buy[column][i] and not pd.isna(prices[column].iloc[i]):
-            return column
-    return None
-
-
-def generate_positions_one_stock(prices, market_prices, long_window, long_min_excess_drawdown,
+def generate_positions_top_drops(prices, members, num_stocks, long_window, long_min_drawdown,
                                  short_window, short_max_drawdown, min_holding_window,
-                                 min_annual_return, recovery=RECOVERY_TRAILING_WINDOW):
+                                 min_annual_return, block_days, recovery=RECOVERY_TRAILING_WINDOW):
     """
-    prices: a DataFrame with one column per stock; market_prices: a list of the market's
-    prices on the same days. Fully invested in at most one stock: on a day out of the
-    market, buys the first stock with an excess-drop buy signal (in the order of the
-    columns), and holds it until its sale; buy signals of other stocks are ignored meanwhile.
-    Positions as in generate_positions: 1 from the day after the purchase to the day of the sale.
+    prices: a DataFrame with one column per stock; members: a DataFrame of the same shape,
+    True if the stock is in the index on that day. The portfolio has num_stocks slots, each
+    with a weight of 1 / num_stocks. Each day, at the close:
+    - sells the stocks that recovered (the sell signal, as in generate_positions), and
+      blocks them on that day and the next block_days days;
+    - fills the empty slots with the stocks with the largest drops among the candidates:
+      the constituents of the index that day (members), not held, not blocked, that fell
+      more than long_min_drawdown over the long window, and not more than
+      short_max_drawdown over the short window (they stabilized). If there are not enough
+      candidates, the remaining slots stay in cash until the next day.
+    Raises ValueError if the index has fewer stocks than slots.
 
-    B drops first: buy B on day 3 and sell it on day 5; A's buy signals on days 4 and 5 come
-    while holding B, so they are ignored; then C drops: buy C on day 9 and sell it on day 11:
-    >>> prices = pd.DataFrame({"A": [100, 100, 90, 80, 79, 79.5, 79.2, 79.4, 80, 81, 82, 83],
-    ...                        "B": [100, 90, 80, 79, 79.5, 80, 81, 82, 83, 84, 85, 86],
-    ...                        "C": [100, 100, 100, 100, 100, 100, 100, 90, 80, 79, 79.5, 80]})
-    >>> flat_market = [100] * 12
-    >>> positions = generate_positions_one_stock(prices, flat_market, 4, 0.1, 2, 0.02, 2, 0.10)
-    >>> positions["A"].tolist()
-    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    >>> positions["B"].tolist()
-    [0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0]
-    >>> positions["C"].tolist()
-    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1]
+    On day 3, A fell 21% over 4 days and B 9%; C did not fall. With a minimum drop of 10%,
+    only A is a candidate: buy it, with a weight of 1/2, and keep the other slot in cash.
+    A recovers and is sold on day 5:
+    >>> days = pd.date_range("2020-01-01", periods=10)
+    >>> prices = pd.DataFrame({"A": [100, 90, 80, 79, 79.5, 80, 81, 82, 83, 84],
+    ...                        "B": [100, 95, 92, 91, 91, 91.2, 91.1, 91.3, 92, 93],
+    ...                        "C": [100, 100, 100, 100, 99.5, 99.8, 99.9, 100, 100.1, 100.2]},
+    ...                       index=days)
+    >>> members = pd.DataFrame(True, index=days, columns=prices.columns)
+    >>> positions = generate_positions_top_drops(prices, members, 2, 4, 0.1, 2, 0.02, 2, 0.10, 5)
+    >>> positions.sum(axis=1).tolist()
+    [0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0]
 
-    If the market drops like B, B's drop is not in excess of the market's. On day 4, A's
-    excess drop is only 21% - 12% = 9%; on day 5, it is 12% - 1% = 11%: buy A on day 5,
-    and sell it on day 8:
-    >>> market = [100, 90, 80, 79, 79.5, 80, 81, 82, 83, 84, 85, 86]
-    >>> positions = generate_positions_one_stock(prices, market, 4, 0.1, 2, 0.02, 2, 0.10)
-    >>> positions["A"].tolist()
-    [0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0]
+    With a minimum drop of 5%, B is a candidate too:
+    >>> positions = generate_positions_top_drops(prices, members, 2, 4, 0.05, 2, 0.02, 2, 0.10, 5)
     >>> positions["B"].tolist()
-    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    [0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0]
+
+    The block: D falls 20%, is bought on day 5 and sold on day 6. It is still down 19.5%
+    over 6 days, so without the block it is bought again on day 7; with a block of 5 days,
+    the slot stays in cash:
+    >>> d_prices = pd.DataFrame({"D": [100, 100, 100, 100, 80, 80, 80.5, 80.5, 80.5, 80.5, 80.5, 80.5]},
+    ...                         index=pd.date_range("2020-01-01", periods=12))
+    >>> d_members = pd.DataFrame(True, index=d_prices.index, columns=d_prices.columns)
+    >>> generate_positions_top_drops(d_prices, d_members, 1, 6, 0.1, 2, 0.02, 1, 0.10, 0)["D"].tolist()
+    [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0]
+    >>> generate_positions_top_drops(d_prices, d_members, 1, 6, 0.1, 2, 0.02, 1, 0.10, 5)["D"].tolist()
+    [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+    Fewer stocks in the index than slots:
+    >>> generate_positions_top_drops(prices, members, 4, 4, 0.1, 2, 0.02, 2, 0.10, 5)
+    Traceback (most recent call last):
+    ...
+    ValueError: On 2020-01-04, only 3 stocks in the index for 4 slots
     """
-    buy = {}
-    for column in prices.columns:
-        buy[column] = excess_buy_signal(prices[column].tolist(), market_prices, long_window,
-                                        long_min_excess_drawdown, short_window, short_max_drawdown)
+    long_drawdowns = rolling_max_drawdown(prices, long_window)
+    short_drawdowns = rolling_max_drawdown(prices, short_window)
+    weight = 1 / num_stocks
 
-    positions = pd.DataFrame(0, index=prices.index, columns=prices.columns)
-    i = 0
-    while i < len(prices):
-        stock = helper_first_stock_to_buy(prices, buy, i)
-        if stock is not None:
+    positions = pd.DataFrame(0.0, index=prices.index, columns=prices.columns)
+    sale_days = {}  # for each stock held, the day of its sale (included)
+    blocked_until = {}  # for each stock sold, the last day it cannot be bought
+    for i in range(long_window - 1, len(prices)):
+        for stock in list(sale_days):
+            if sale_days[stock] <= i:  # sold at the close of day i
+                blocked_until[stock] = sale_days[stock] + block_days
+                del sale_days[stock]
+
+        day = prices.index[i]
+        if members.loc[day].sum() < num_stocks:
+            raise ValueError(f"On {day.date()}, only {members.loc[day].sum()} stocks in the "
+                             f"index for {num_stocks} slots")
+
+        num_to_buy = num_stocks - len(sale_days)
+        if num_to_buy == 0:
+            continue
+
+        blocked = []
+        for stock in blocked_until:
+            if i <= blocked_until[stock]:
+                blocked.append(stock)
+
+        dropped = long_drawdowns.loc[day] > long_min_drawdown
+        stabilized = short_drawdowns.loc[day] < short_max_drawdown
+        candidates = long_drawdowns.loc[day][members.loc[day] & dropped & stabilized]
+        candidates = candidates.drop(list(sale_days) + blocked, errors="ignore")
+
+        # If there are fewer candidates than empty slots, the rest stays in cash
+        for stock in candidates.sort_values(ascending=False).index[:num_to_buy]:
             holding_period = helper_holding_period(prices[stock].tolist(), i, long_window,
                                                    min_holding_window, min_annual_return, recovery)
-            positions.iloc[i + 1:i + holding_period + 1, positions.columns.get_loc(stock)] = 1
-            i += holding_period
-        i += 1
+            positions.iloc[i + 1:i + holding_period + 1, positions.columns.get_loc(stock)] = weight
+            sale_days[stock] = i + holding_period
 
     return positions
 
@@ -242,18 +242,16 @@ class DropTradingStrategy:
         return positions
 
 
-class OneStockDropTradingStrategy:
+class TopDropsStrategy:
 
-    def set_market_prices(self, market_prices):
-        self.market_prices = market_prices
+    def set_members(self, members):
+        self.members = members
 
     def generate_positions(self, prices):
-        # The market's prices on the days of the stocks' prices
-        market_prices = self.market_prices.reindex(prices.index).tolist()
-        return generate_positions_one_stock(prices, market_prices, LONG_WINDOW,
-                                            LONG_MIN_EXCESS_DRAWDOWN, SHORT_WINDOW,
-                                            SHORT_MAX_DRAWDOWN, MIN_HOLDING_WINDOW,
-                                            MIN_ANNUAL_RETURN, recovery=RECOVERY)
+        return generate_positions_top_drops(prices, self.members, NUM_STOCKS, LONG_WINDOW,
+                                            LONG_MIN_DRAWDOWN, SHORT_WINDOW, SHORT_MAX_DRAWDOWN,
+                                            MIN_HOLDING_WINDOW, MIN_ANNUAL_RETURN, BLOCK_DAYS,
+                                            recovery=RECOVERY)
 
 
 if '__main__' == __name__:
@@ -266,26 +264,20 @@ if '__main__' == __name__:
         print('Unable to run doc-tests, please see Miguel!')
 
     # Backtest on an index
-    from midas.backtester import Backtester, helper_download_prices
+    from midas.backtester import Backtester
 
-    backtester = Backtester()
-    backtester.set_benchmark(MARKET)
-    backtester.load_prices_from_yahoo([MARKET], START, END)
-    backtester.set_strategy(DropTradingStrategy())
-    backtester.run()
     print(f"From {START} to {END}:")
-    backtester.print_results()
+    Backtester(DropTradingStrategy(), tickers=[MARKET], start=START, end=END, benchmark=MARKET)
 
-    # Backtest on the public companies funded by Y Combinator, at most one at a time
-    backtester = Backtester()
-    backtester.set_benchmark(MARKET)
-    backtester.load_prices_from_yahoo(YCOMBINATOR_TICKERS, YCOMBINATOR_START, END)
-    strategy = OneStockDropTradingStrategy()
-    strategy.set_market_prices(helper_download_prices([MARKET], YCOMBINATOR_START, END)[MARKET])
-    backtester.set_strategy(strategy)
-    backtester.run()
-    print(f"\n{len(YCOMBINATOR_TICKERS)} companies funded by Y Combinator, from {YCOMBINATOR_START} to {END}:")
-    backtester.print_results()
-    traded = backtester.positions.sum()
-    print("Days held, by company:")
-    print(traded[traded > 0].sort_values(ascending=False).to_string())
+    # Backtest on the SP500 stocks, with CRSP: every stock that was in the index since
+    # SP500_STOCKS_START (no survivorship bias), bought only while in the index (no
+    # look-ahead bias)
+    returns = crsp.load_sp500_daily_returns(SP500_STOCKS_START, END)
+    members = sp500.load_membership(returns.index, returns.columns)
+    strategy = TopDropsStrategy()
+    strategy.set_members(members)
+    print(f"\n{NUM_STOCKS} SP500 stocks with the largest drops, from {SP500_STOCKS_START} to {END}:")
+    backtester = Backtester(strategy, prices=crsp.returns_to_prices(returns), benchmark=MARKET)
+    num_held = (backtester.positions > 0).sum(axis=1).iloc[LONG_WINDOW:]
+    print(f"Stocks held per day: {num_held.min()} to {num_held.max()}; "
+          f"{num_held.eq(NUM_STOCKS).mean():.1%} of the days with all {NUM_STOCKS} slots invested")

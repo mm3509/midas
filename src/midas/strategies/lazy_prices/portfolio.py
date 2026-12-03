@@ -75,8 +75,8 @@ def compute_returns(prices):
 
 class LazyPricesStrategy:
     """
-    Holds the two legs from the as-of date of the screen: a position of 1 in each long and
-    -1 in each short, every day of the backtest.
+    Holds the two legs from the as-of date of the screen, every day of the backtest: a weight
+    of 1/N in each of the N longs and -1/N in each of the N shorts.
     """
 
     def set_screen(self, screen, num_companies):
@@ -86,10 +86,10 @@ class LazyPricesStrategy:
         self.tickers = self.longs["ticker"].tolist() + self.shorts["ticker"].tolist()
 
     def generate_positions(self, prices):
-        positions = pd.DataFrame(0, index=prices.index, columns=prices.columns)
+        positions = pd.DataFrame(0.0, index=prices.index, columns=prices.columns)
         for ticker in prices.columns:
             if ticker in self.longs["ticker"].values:
-                positions[ticker] = 1
+                positions[ticker] = 1 / len(self.longs)
             elif ticker in self.shorts["ticker"].values:
-                positions[ticker] = -1
+                positions[ticker] = -1 / len(self.shorts)
         return positions

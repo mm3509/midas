@@ -19,11 +19,15 @@ Usage:
     python edgar.py sp500                  # the latest 2 10-K and 10-Q of the S&P 500
     python edgar.py all [start_date]       # all 10-K and 10-Q filed since start_date (default:
                                            # 2 years ago) by the companies of yahoo.equity_tickers.csv
+    python edgar.py backwards [quarter]    # all 10-K and 10-Q of every filer, quarter by quarter
+                                           # backwards, from the quarter before the oldest
+                                           # filing on disk (or from quarter, e.g. 2024Q3)
 """
 
 import json
 import os
 import random
+import re
 import shutil
 import time
 from pathlib import Path
@@ -55,6 +59,10 @@ FORMS = ["10-K", "10-Q"]
 NUM_FILINGS = 2
 SEED = 0
 MIN_FREE_GB = 3  # stop before the disk is full
+# EDGAR's full index lists every filing of each quarter since 1993, including the filings of
+# companies that were later delisted
+FIRST_QUARTER = pd.Period("1993Q1", freq="Q")
+SUBMISSIONS_DIR = FILINGS_DIR / "submissions"  # the list of 10-K and 10-Q of each CIK
 
 
 def helper_download(url):
@@ -305,6 +313,111 @@ def download_all_since(ciks, start_date, forms=FORMS):
     return failed
 
 
+def helper_parse_form_index(text, forms):
+    """
+    The (CIK, filing date) of the filings of forms in a form.idx file of EDGAR's full index.
+    >>> text = ("Form Type   Company Name   CIK   Date Filed  File Name\\n"
+    ...         "-----------------------------------------------------\\n"
+    ...         "10-K             ACME CORP     22872       1995-01-13  edgar/data/22872/x.txt\\n"
+    ...         "10-K/A           ACME CORP     22872       1995-02-13  edgar/data/22872/y.txt\\n"
+    ...         "10-Q             BETA  INC     105634      1995-03-17  edgar/data/105634/z.txt\\n")
+    >>> helper_parse_form_index(text, ["10-K", "10-Q"])
+    [(22872, '1995-01-13'), (105634, '1995-03-17')]
+    """
+    filings = []
+    for line in text.splitlines():
+        parts = re.split(r"\s{2,}", line.strip())
+        # Columns: form, company name, CIK, date filed, file name (the name can have spaces)
+        if len(parts) >= 5 and parts[0] in forms and parts[-3].isdigit():
+            filings.append((int(parts[-3]), parts[-2]))
+    return filings
+
+
+def list_quarter_filers(quarter, forms):
+    """The CIKs that filed one of forms in quarter (a pd.Period, e.g. 1995Q1)."""
+    url = f"https://www.sec.gov/Archives/edgar/full-index/{quarter.year}/QTR{quarter.quarter}/form.idx"
+    text = helper_get(url).decode("latin-1")
+    return sorted(set(cik for cik, _ in helper_parse_form_index(text, forms)))
+
+
+def list_filings_cached(cik, forms):
+    """
+    list_filings, keeping only forms, saved in SUBMISSIONS_DIR: going backwards, each company
+    is listed once, not once per quarter.
+    """
+    path = SUBMISSIONS_DIR / f"{cik}.json"
+    if path.exists():
+        with open(path) as f:
+            return json.load(f)
+    filings = []
+    for filing in list_filings(cik, include_older=True):
+        if filing["form"] in forms:
+            filings.append(filing)
+    SUBMISSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(filings, f)
+    return filings
+
+
+def helper_oldest_filing_date(forms):
+    """The oldest filing date of the files on disk, from their names, or None."""
+    oldest = None
+    for form in forms:
+        folder = FILINGS_DIR / form
+        if not folder.is_dir():
+            continue
+        for name in os.listdir(folder):
+            parts = name.split("_")
+            if len(parts) >= 4 and not name.endswith(".part"):
+                if oldest is None or parts[2] < oldest:
+                    oldest = parts[2]
+    return oldest
+
+
+def helper_check_drive():
+    """Refuses to write to /media or /mnt if the drive is not mounted (it would fill the system disk)."""
+    path = FILINGS_DIR.resolve()
+    if path.parts[1] in ("media", "mnt"):
+        mount = path
+        while not os.path.ismount(mount):
+            mount = mount.parent
+        if mount == Path("/"):
+            raise RuntimeError(f"{FILINGS_DIR} is not on a mounted drive: mount it first")
+
+
+def download_all_backwards(start_quarter, forms=FORMS):
+    """
+    Saves every filing of forms, quarter by quarter from start_quarter back to FIRST_QUARTER,
+    for every company that filed in that quarter (from EDGAR's full index, so including
+    companies delisted since). Files already on disk are skipped, so this can be stopped
+    (Ctrl-C) and restarted. Returns the CIKs that failed.
+    """
+    helper_remove_partial_files(forms)
+    failed = []
+    quarter = start_quarter
+    while quarter >= FIRST_QUARTER:
+        first_day = str(quarter.start_time.date())
+        last_day = str(quarter.end_time.date())
+        ciks = list_quarter_filers(quarter, forms)
+        print(f"{time.strftime('%H:%M:%S')} {quarter}: {len(ciks)} companies", flush=True)
+        for i in range(len(ciks)):
+            free_gb = shutil.disk_usage(FILINGS_DIR).free / 1e9
+            if free_gb < MIN_FREE_GB:
+                print(f"Stopping: only {free_gb:.1f} GB free on disk")
+                return failed
+            try:
+                for filing in list_filings_cached(ciks[i], forms):
+                    in_quarter = first_day <= filing["filing_date"] <= last_day
+                    if in_quarter and filing["report_date"]:
+                        helper_save_filing(ciks[i], filing)
+            except Exception as error:
+                # After all retries, move on to the next company.
+                print(f"Failed for CIK {ciks[i]} in {quarter}: {error}")
+                failed.append(ciks[i])
+        quarter -= 1
+    return failed
+
+
 def load_10k_filing_dates(cik):
     """
     Returns the list of (report date, filing date) of the 10-K filings of cik, from the
@@ -344,6 +457,8 @@ def load_sp500_ciks():
 if "__main__" == __name__:
     import sys
 
+    if len(sys.argv) > 1 and sys.argv[1] == "backwards":
+        helper_check_drive()
     FILINGS_DIR.mkdir(parents=True, exist_ok=True)
     if len(sys.argv) > 1 and sys.argv[1] == "all":
         from midas.data.yahoo import load_equity_tickers
@@ -353,5 +468,17 @@ if "__main__" == __name__:
         print(f"Done. Failed CIKs: {download_all_since(load_equity_tickers()['cik'], start_date)}")
     elif len(sys.argv) > 1 and sys.argv[1] == "sp500":
         print(f"Done. Failed CIKs: {download_all_latest(load_sp500_ciks())}")
+    elif len(sys.argv) > 1 and sys.argv[1] == "backwards":
+        helper_check_drive()
+        if len(sys.argv) > 2:
+            start_quarter = pd.Period(sys.argv[2], freq="Q")
+        else:
+            oldest = helper_oldest_filing_date(FORMS)
+            if oldest is None:
+                start_quarter = pd.Period(pd.Timestamp.today(), freq="Q")
+            else:
+                start_quarter = pd.Period(oldest, freq="Q") - 1
+        print(f"Downloading backwards from {start_quarter} to {FIRST_QUARTER} into {FILINGS_DIR}")
+        print(f"Done. Failed CIKs: {download_all_backwards(start_quarter)}")
     elif len(sys.argv) > 1 and sys.argv[1] == "tickers":
         download_company_tickers()
